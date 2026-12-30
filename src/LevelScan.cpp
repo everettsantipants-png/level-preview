@@ -200,11 +200,19 @@ LevelScan scanLevel(PlayLayer* layer) {
     auto& level = scan.level;
     scan.platformer = layer->m_isPlatformer;
 
-    float last = 0.f;
+        float last = 0.f;
+    int index = -1;
     for (auto object : CCArrayExt<GameObject*>(layer->m_objects)) {
+        index++;
         last = std::max(last, object->getPositionX());
         if (auto trigger = readTrigger(object)) level.triggers.push_back(std::move(*trigger));
-        else if (auto obstacle = readObject(object)) level.objects.push_back(std::move(*obstacle));
+        else if (auto obstacle = readObject(object)) {
+            // So that it can be found again while the level is running.
+            obstacle->id = index;
+            obstacle->homeX = obstacle->x;
+            obstacle->homeY = obstacle->y;
+            level.objects.push_back(std::move(*obstacle));
+        }
     }
 
     level.ground = GROUND;
