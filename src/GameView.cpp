@@ -339,27 +339,30 @@ void GameView::startSolving() {
     );
 }
 
-void GameView::onTick() {
-    if (m_state != State::Ready || m_run.empty()) return;
-    auto player = m_layer->m_player1;
+void GameView::updateStarting() {
+    if (!m_layer) {
+        auto scene = CCDirector::get()->getRunningScene();
+        if (!scene) return;
 
-    if (m_platformer) {
-        player->m_yVelocity = 0.0;
-        player->setPosition({m_tourX, m_run.at(m_tourX).y});
+        // The level has to be in the scene to run, and directly in it because
+        // it expects to fill the window.
+        m_stage = Stage::create();
+        m_stage->setID("stage"_spr);
+        scene->addChild(m_stage, -1000);
+
+        m_layer = m_loadingLayer;
+        m_stage->addChild(m_layer);
+        m_loadingLayer = nullptr;
+        this->takeControls();
         return;
     }
-    // The run only knows how to go right. Let the game handle the rest.
-    if (!m_pilot || player->m_isGoingLeft || player->m_isSideways) return this->setHolding(false);
 
-    // Like a real macro, this only presses the button. The game does all of
-    // the moving, so what's on screen is what the level really does.
-    auto move = m_pilot->decide(readPlayer(m_layer, m_holding));
-    this->setHolding(move.hold);
-    if (move.pulled) {
-        player->m_yVelocity = move.velocity / VELOCITY_UNIT;
-        player->setPosition({player->getPositionX(), move.y});
+    // The game starts by itself a moment after the level appears.
+    this->takeControls();
+    if (!m_layer->m_started) {
+        if (++m_waitedFrames < START_PATIENCE) return;
+        m_layer->startGame();
     }
-}
     // Starting a level hides the mouse.
     PlatformToolbox::showCursor();
     m_state = State::Ready;
