@@ -200,7 +200,7 @@ LevelScan scanLevel(PlayLayer* layer) {
     auto& level = scan.level;
     scan.platformer = layer->m_isPlatformer;
 
-        float last = 0.f;
+    float last = 0.f;
     int index = -1;
     for (auto object : CCArrayExt<GameObject*>(layer->m_objects)) {
         index++;

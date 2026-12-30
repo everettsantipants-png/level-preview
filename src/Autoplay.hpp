@@ -7,6 +7,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <utility>
 #include <vector>
 
 namespace autoplay {
@@ -69,6 +72,9 @@ struct Object {
     int8_t cornerX = 0;
     int8_t cornerY = 0;
     std::vector<int16_t> groups;
+    int32_t id = -1;     // tells the pilot which object in the game this is
+    float homeX = 0.f;   // where it was before any triggers
+    float homeY = 0.f;
 };
 
 // The triggers that decide where obstacles are by the time the player arrives.
@@ -117,6 +123,8 @@ struct Frame {
     bool dual = false;
     bool grounded = false;
     bool clipping = false;  // passing through something the search couldn't get around
+    uint32_t cost = 0;      // how bad the run is up to here
+    uint16_t missed = 0;    // how many portals it went past without touching them
 };
 
 struct Run {
@@ -136,6 +144,8 @@ struct Options {
     // Stop trying so hard after this many seconds. Some levels depend on
     // things the search doesn't know about, and can't be solved at all.
     float patience = 15.f;
+    // How many to keep from then on.
+    int hurriedWidth = 250;
 };
 
 // Shared between the search and whoever is waiting for it.
@@ -153,6 +163,36 @@ void applyTriggers(Level& level);
 
 // Returns an empty run if it was cancelled.
 Run solve(Level const& level, Options const& options, Control& control);
+
+// Plays the level for real. The run is only the plan: before every step this
+// compares the player in the game with what should have happened, and works
+// out new inputs from the real situation as soon as the two drift apart.
+class Pilot {
+public:
+    // Moves an object to where the player will meet it. Returns false if it's
+    // turned off.
+    using Refresh = std::function<bool(Object& object)>;
+
+    struct Move {
+        bool hold = false;
+        // Only when no inputs would get the player back on the route: where to
+        // pull it instead.
+        bool pulled = false;
+        float y = 0.f;
+        float velocity = 0.f;
+    };
+
+    // The level has to be the one the run was made for.
+    Pilot(Level level, Run const& run, Refresh refresh);
+    ~Pilot();
+
+    // Call before every physics step.
+    Move decide(Frame const& player);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
 
 // A gentle path past the interesting parts of the level, for levels that can't
 // be played by only pressing one button.
