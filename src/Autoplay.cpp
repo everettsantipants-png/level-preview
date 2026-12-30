@@ -35,10 +35,36 @@ constexpr float FLYING_CLIP = 6.f;
 // the button down so that every jump is its own press, and a lot for passing
 // through obstacles.
 constexpr uint32_t PRESS_COST = 8;
-constexpr uint32_t STEER_COST = 1;
+constexpr uint32_t STEER_COST = 3;
 constexpr uint32_t HOLD_COST = 1;
 constexpr uint32_t SLIDE_COST = 1;
 constexpr uint32_t CLIP_COST = 100000;
+
+// Runs that squeeze past things only work on paper. Anything closer than this
+// costs extra, more the closer it gets.
+constexpr float COMFORT = 16.f;
+constexpr float CLOSE_COST = 12.f;
+
+// Levels are built around their portals. Getting past one without it is the
+// start of a completely different route, which is worse than passing through
+// a few obstacles. Orbs and pads are only a hint.
+constexpr uint32_t MISSED_PORTAL_COST = 250000;
+constexpr uint32_t MISSED_SPEED_COST = 150000;
+constexpr uint32_t MISSED_ORB_COST = 24;
+
+// How far the pilot plans ahead, in steps, and when it makes a new plan.
+constexpr int PLAN_STEPS = 100;
+constexpr int PLAN_RESERVE = 45;
+constexpr float DRIFT_TOLERANCE = 2.f;
+// How much worse than planned the run's own inputs may turn out.
+constexpr uint32_t PLAN_TOLERANCE = 60;
+// Being this far away from the run, or in a different mode, for this many
+// steps means that the player lost its way and has to be pulled back.
+constexpr float LOST_DISTANCE = 240.f;
+constexpr int LOST_STEPS = 45;
+constexpr float PULL_SPEED = 3.f;  // per physics step
+// How long to stay on the run after getting back to it, in steps.
+constexpr int PULL_STEPS = 24;
 
 // How long a run may ignore collisions once it gave up on one, in steps.
 constexpr int CLIP_STEPS = 8;
@@ -59,7 +85,10 @@ struct State {
     float boost = 0.f;      // time left in a robot jump
     float dashSlope = 0.f;
     std::array<int32_t, 3> used{-1, -1, -1};
+    int32_t nextGate = 0;   // the first gate that isn't behind the player yet
+    uint32_t gates = 0;     // which of the ones from there on were touched
     uint32_t cost = 0;
+    uint16_t missed = 0;    // portals it should have touched
     Mode mode = Mode::Cube;
     uint8_t speed = 1;
     uint8_t immune = 0;
@@ -134,6 +163,7 @@ public:
             auto to = tops.begin() + static_cast<std::ptrdiff_t>(std::min(i + ahead, tops.size()));
             m_limits[i] = std::max(*std::max_element(from, to) + 8.f * GRID, level.ground + 20.f * GRID);
         }
+        this->findGates();
     }
 
     enum class Result { Alive, Died, Lost };
@@ -147,12 +177,150 @@ public:
             state.cost += CLIP_COST;
         }
         if (state.immune > 0) state.immune--;
+        else state.cost += this->discomfort(state);
+        if (!this->passGates(state) && !forgive) return Result::Died;
         bool open = state.ceiling >= NO_CEILING;
         if (open && state.y > m_limits[this->columnAt(state.x)]) return Result::Lost;
         return Result::Alive;
     }
 
+    int32_t gateAt(double x) const {
+        auto gate = std::lower_bound(m_gates.begin(), m_gates.end(), static_cast<float>(x), [](Gate const& gate, float x) {
+            return gate.edge < x;
+        });
+        return static_cast<int32_t>(gate - m_gates.begin());
+    }
+
 private:
+    // A portal, orb or pad the player should touch on the way.
+    struct Gate {
+        float x;
+        float edge;  // it's too late for this one from here on
+        Kind kind;
+        float value;
+    };
+
+    static bool isGate(Kind kind) {
+        return kind >= Kind::YellowOrb && kind != Kind::TeleportPortal && kind != Kind::ToggleGravity;
+    }
+
+    void findGates() {
+        std::vector<int32_t> order;
+        for (size_t i = 0; i < m_level.objects.size(); i++) {
+            if (isGate(m_level.objects[i].kind)) order.push_back(static_cast<int32_t>(i));
+        }
+        std::sort(order.begin(), order.end(), [this](int32_t a, int32_t b) {
+            return m_level.objects[a].x < m_level.objects[b].x;
+        });
+
+        // Portals next to each other are for different routes, or to cover
+        // more space. Any of them will do.
+        std::vector<Gate> gates;
+        std::vector<size_t> gateOf(order.size());
+        for (size_t i = 0; i < order.size(); i++) {
+            auto const& object = m_level.objects[order[i]];
+            float edge = object.x + object.halfWidth;
+            size_t found = gates.size();
+            for (size_t back = 1; back <= std::min<size_t>(gates.size(), 12); back++) {
+                auto const& gate = gates[gates.size() - back];
+                bool same = gate.kind == object.kind && (gate.value == object.value || gate.kind == Kind::ModePortal);
+                if (same && object.x - gate.x < GRID / 2.f) {
+                    found = gates.size() - back;
+                    break;
+                }
+            }
+            if (found == gates.size()) gates.push_back({object.x, edge, object.kind, object.value});
+            gates[found].edge = std::max(gates[found].edge, edge);
+            gateOf[i] = found;
+        }
+
+        std::vector<int32_t> byEdge(gates.size());
+        for (size_t i = 0; i < byEdge.size(); i++) byEdge[i] = static_cast<int32_t>(i);
+        std::sort(byEdge.begin(), byEdge.end(), [&](int32_t a, int32_t b) { return gates[a].edge < gates[b].edge; });
+        std::vector<int32_t> position(gates.size());
+        for (size_t i = 0; i < byEdge.size(); i++) {
+            position[byEdge[i]] = static_cast<int32_t>(i);
+            m_gates.push_back(gates[byEdge[i]]);
+        }
+        m_gateOf.assign(m_level.objects.size(), -1);
+        for (size_t i = 0; i < order.size(); i++) m_gateOf[order[i]] = position[gateOf[i]];
+    }
+
+    void touchGate(State& state, int32_t index) const {
+        auto ahead = m_gateOf[index] - state.nextGate;
+        if (ahead >= 0 && ahead < 32) state.gates |= 1u << ahead;
+    }
+
+    // What it costs to get past something without touching it. Portals don't
+    // matter if they wouldn't have changed anything.
+    static uint32_t missedCost(State const& state, Gate const& gate) {
+        switch (gate.kind) {
+            case Kind::NormalGravity: return state.flipped ? MISSED_PORTAL_COST : 0;
+            case Kind::InverseGravity: return state.flipped ? 0 : MISSED_PORTAL_COST;
+            case Kind::ModePortal: return static_cast<float>(state.mode) == gate.value ? 0 : MISSED_PORTAL_COST;
+            case Kind::MiniPortal: return state.mini ? 0 : MISSED_PORTAL_COST;
+            case Kind::RegularPortal: return state.mini ? MISSED_PORTAL_COST : 0;
+            case Kind::DualPortal: return state.dual ? 0 : MISSED_PORTAL_COST;
+            case Kind::SoloPortal: return state.dual ? MISSED_PORTAL_COST : 0;
+            case Kind::SpeedPortal: return static_cast<float>(state.speed) == gate.value ? 0 : MISSED_SPEED_COST;
+            default: return MISSED_ORB_COST;
+        }
+    }
+
+    // Returns false if this is the start of a wrong route.
+    bool passGates(State& state) const {
+        bool good = true;
+        float back = static_cast<float>(state.x) - state.half();
+        while (state.nextGate < static_cast<int32_t>(m_gates.size()) && m_gates[static_cast<size_t>(state.nextGate)].edge < back) {
+            if ((state.gates & 1u) == 0) {
+                auto cost = missedCost(state, m_gates[static_cast<size_t>(state.nextGate)]);
+                state.cost += cost;
+                if (cost > MISSED_ORB_COST) {
+                    state.missed++;
+                    good = false;
+                }
+            }
+            state.gates >>= 1;
+            state.nextGate++;
+        }
+        return good;
+    }
+
+    // How uncomfortably close the player is to something deadly.
+    uint32_t discomfort(State const& state) const {
+        float half = state.half();
+        auto x = static_cast<float>(state.x);
+        bool flying = state.mode == Mode::Ship || state.mode == Mode::Ufo || state.mode == Mode::Wave || state.mode == Mode::Swing;
+        float gap = COMFORT;
+
+        auto to = this->columnAt(x + half + COMFORT);
+        for (auto column = this->columnAt(x - half - COMFORT); column <= to; column++) {
+            for (auto index : m_columns[column]) {
+                auto const& object = m_level.objects[index];
+                if (object.kind != Kind::Hazard && !(flying && object.kind <= Kind::Slope)) continue;
+                float dx = std::abs(x - object.x);
+                float dy = std::abs(state.y - object.y);
+                float distance;
+                if (object.radius > 0.f) {
+                    distance = std::hypot(std::max(dx - half, 0.f), std::max(dy - half, 0.f)) - object.radius;
+                }
+                else {
+                    distance = std::max(dx - object.halfWidth, dy - object.halfHeight) - half;
+                }
+                if (object.kind == Kind::Slope && dx < object.halfWidth) {
+                    // The box around a slope is half empty.
+                    float t = (x - object.x + object.halfWidth) / (2.f * object.halfWidth);
+                    float filled = 2.f * object.halfHeight * (object.cornerX > 0 ? t : 1.f - t);
+                    float surface = object.y - static_cast<float>(-object.cornerY) * (object.halfHeight - filled);
+                    distance = std::max(distance, (state.y - surface) * static_cast<float>(-object.cornerY) - half);
+                }
+                gap = std::min(gap, distance);
+            }
+        }
+        float closeness = 1.f - std::max(gap, 0.f) / COMFORT;
+        return static_cast<uint32_t>(CLOSE_COST * closeness * closeness);
+    }
+
     size_t columnAt(double x) const {
         auto column = static_cast<int64_t>(std::floor(x / GRID)) + 1;
         return static_cast<size_t>(std::clamp<int64_t>(column, 0, static_cast<int64_t>(m_columns.size()) - 1));
@@ -357,6 +525,8 @@ private:
                 auto const& object = m_level.objects[index];
                 if (object.kind >= Kind::YellowOrb && overlaps(state, object, state.half())) {
                     this->touch(state, object, index);
+                    // Orbs only count if they were actually hit.
+                    if (object.kind > Kind::SpiderOrb || state.used[0] == index) this->touchGate(state, index);
                 }
             }
         }
@@ -571,9 +741,16 @@ private:
     Level const& m_level;
     std::vector<std::vector<int32_t>> m_columns;
     std::vector<float> m_limits;
+    std::vector<Gate> m_gates;       // sorted by edge
+    std::vector<int32_t> m_gateOf;   // for every object, or -1
 
     friend State startState(World const&, Start const&);
+    friend void enterMode(World const&, State&, Mode, float);
 };
+
+void enterMode(World const& world, State& state, Mode mode, float portalY) {
+    world.setMode(state, mode, portalY);
+}
 
 State startState(World const& world, Start const& start) {
     State state;
@@ -585,6 +762,7 @@ State startState(World const& world, Start const& start) {
     world.setMode(state, start.mode, world.m_level.ground);
     state.y = std::max(start.y, state.floor + state.half());
     state.grounded = true;
+    state.nextGate = world.gateAt(state.x);
     return state;
 }
 
@@ -595,6 +773,8 @@ struct Node {
     float y;
     float v;
     int32_t parent;
+    uint32_t cost;
+    uint16_t missed;
     Mode mode;
     uint8_t speed;
     uint8_t flags;
@@ -617,7 +797,7 @@ Node toNode(State const& state, int32_t parent) {
     if (state.dual) flags |= Dual;
     if (state.grounded) flags |= Grounded;
     if (state.immune > 0) flags |= Clipping;
-    return {static_cast<float>(state.x), state.y, state.side() * state.v, parent, state.mode, state.speed, flags};
+    return {static_cast<float>(state.x), state.y, state.side() * state.v, parent, state.cost, state.missed, state.mode, state.speed, flags};
 }
 
 Frame toFrame(Node const& node) {
@@ -633,6 +813,8 @@ Frame toFrame(Node const& node) {
         .dual = (node.flags & Dual) != 0,
         .grounded = (node.flags & Grounded) != 0,
         .clipping = (node.flags & Clipping) != 0,
+        .cost = node.cost,
+        .missed = node.missed,
     };
 }
 
@@ -667,11 +849,10 @@ uint64_t coarseKey(State const& s) {
 
 class Search {
 public:
-    Search(Level const& level, Options const& options, Control& control)
-        : m_level(level), m_options(options), m_control(control), m_world(level) {}
+    Search(Level const& level, World const& world, State const& start, Options const& options, Control& control, Run const* guide = nullptr)
+        : m_level(level), m_world(world), m_guide(guide), m_options(options), m_control(control), m_states{start} {}
 
     Run run() {
-        m_states = {startState(m_world, m_level.start)};
         m_history.push_back({toNode(m_states.front(), -1)});
 
         // How hard to look, and until which step.
@@ -762,9 +943,13 @@ private:
     }
 
     bool advance(Effort effort) {
-        auto width = static_cast<size_t>(effort == Effort::Normal || m_hurrying ? m_options.width : m_options.retryWidth);
+        auto width = static_cast<size_t>(m_hurrying ? m_options.hurriedWidth : effort == Effort::Normal ? m_options.width : m_options.retryWidth);
         m_candidates.clear();
         m_seen.clear();
+
+        // All states are at about the same x, so they share one target.
+        Frame target;
+        if (m_guide) target = m_guide->at(static_cast<float>(m_states.front().x) + SPEEDS[m_states.front().speed] * TICK * TICKS_PER_STEP);
 
         for (size_t i = 0; i < m_states.size(); i++) {
             for (bool hold : {false, true}) {
@@ -778,6 +963,11 @@ private:
                 if (m_world.step(state, hold, effort == Effort::Forgiving) != World::Result::Alive) continue;
                 // Flying looks better than sliding along the floor.
                 if (state.mode == Mode::Ship && state.v == 0.f) state.cost += SLIDE_COST;
+                if (m_guide && target.mode == state.mode) {
+                    // Stay with the plan, but don't fidget over tiny differences.
+                    float distance = std::max(std::abs(state.y - target.y) - 4.f, 0.f);
+                    state.cost += static_cast<uint32_t>(std::min(distance, 90.f) / 5.f);
+                }
 
                 auto [found, added] = m_seen.try_emplace(fineKey(state), m_candidates.size());
                 if (added) m_candidates.push_back({state, static_cast<int32_t>(i), 0});
@@ -818,7 +1008,6 @@ private:
             return a.cost < b.cost;
         });
         auto index = static_cast<int32_t>(best - m_states.begin());
-        m_run.clips = static_cast<int>(best->cost / CLIP_COST);
 
         m_run.frames.reserve(m_history.size());
         for (auto step = m_history.rbegin(); step != m_history.rend(); ++step) {
@@ -827,12 +1016,19 @@ private:
             index = node.parent;
         }
         std::reverse(m_run.frames.begin(), m_run.frames.end());
+
+        bool clipping = false;
+        for (auto const& frame : m_run.frames) {
+            if (frame.clipping && !clipping) m_run.clips++;
+            clipping = frame.clipping;
+        }
     }
 
     Level const& m_level;
+    World const& m_world;
+    Run const* m_guide;
     Options m_options;
     Control& m_control;
-    World m_world;
     Run m_run;
     bool m_hurrying = false;
 
@@ -986,7 +1182,229 @@ Frame Run::at(float x) const {
 
 Run solve(Level const& level, Options const& options, Control& control) {
     if (level.length <= level.start.x) return {};
-    return Search(level, options, control).run();
+    World world(level);
+    return Search(level, world, startState(world, level.start), options, control).run();
+}
+
+// ---------------------------------------------------------------- pilot
+
+struct Pilot::Impl {
+    // What should be true before a step, and what to do in it.
+    struct Planned {
+        State state;
+        bool hold;
+    };
+
+    Level level;
+    Run const& run;
+    Refresh refresh;
+
+    Level nearby;                   // the part of the level the plan is about
+    std::vector<Planned> plan;
+    size_t tick = 0;
+
+    bool pulling = false;
+    bool detached = false;   // the player was teleported to where the run never was
+    int lostTicks = 0;
+    int rejoinedTicks = 0;
+    uint16_t knownMissed = 0;
+    float lastX = 0.f;
+    float lastY = 0.f;
+
+    Impl(Level level, Run const& run, Refresh refresh)
+        : level(std::move(level)), run(run), refresh(std::move(refresh)) {
+        for (auto& object : this->level.objects) object.groups.clear();
+        std::sort(this->level.objects.begin(), this->level.objects.end(), [](auto const& a, auto const& b) { return a.x < b.x; });
+    }
+
+    static bool sameForm(Frame const& a, Frame const& b) {
+        return a.mode == b.mode && a.flipped == b.flipped && a.mini == b.mini && a.speed == b.speed;
+    }
+
+    static bool differs(State const& expected, Frame const& player) {
+        return expected.mode != player.mode || expected.flipped != player.flipped
+            || expected.mini != player.mini || expected.speed != player.speed
+            || std::abs(static_cast<float>(expected.x) - player.x) > DRIFT_TOLERANCE * 2.f
+            || std::abs(expected.y - player.y) > DRIFT_TOLERANCE;
+    }
+
+    // Keeps track of whether the player and the run are still on the same route.
+    void compare(Frame const& player) {
+        auto target = run.at(player.x);
+        bool away = std::abs(target.y - player.y) > LOST_DISTANCE;
+        bool jumped = std::abs(player.y - lastY) > GRID;
+        if (player.x < lastX || player.x - lastX > GRID) {
+            // Someone moved the slider, so start over.
+            plan.clear();
+            tick = 0;
+            pulling = detached = jumped = false;
+            lostTicks = 0;
+        }
+        lastX = player.x;
+        lastY = player.y;
+        if (!away) detached = false;
+        else if (jumped) detached = true;
+
+        if (sameForm(target, player)) knownMissed = target.missed;
+        bool lost = away || !sameForm(target, player);
+        // If the run itself missed a portal, the player is the one to trust.
+        if (!lost || detached || target.missed != knownMissed) lostTicks = 0;
+        else if (++lostTicks > LOST_STEPS * TICKS_PER_STEP) {
+            pulling = true;
+            rejoinedTicks = 0;
+        }
+        if (detached || target.missed != knownMissed) pulling = false;
+    }
+
+    void lookAround(Frame const& player, float distance) {
+        nearby.ground = level.ground;
+        nearby.length = player.x + distance;
+        nearby.objects.clear();
+        // Objects can have moved, so look further than strictly needed.
+        auto object = std::lower_bound(level.objects.begin(), level.objects.end(), player.x - 600.f, [](Object const& object, float x) {
+            return object.x < x;
+        });
+        for (; object != level.objects.end() && object->x < nearby.length + 600.f; ++object) {
+            auto copy = *object;
+            if (refresh && !refresh(copy)) continue;
+            if (copy.x + copy.halfWidth < player.x - 100.f || copy.x - copy.halfWidth > nearby.length + 100.f) continue;
+            nearby.objects.push_back(std::move(copy));
+        }
+    }
+
+    // The height of the portal that put the player into its current mode.
+    float portalHeight(Frame const& player) const {
+        float best = level.ground;
+        float bestDistance = NO_CEILING;
+        for (auto const& object : level.objects) {
+            if (object.x > player.x + 60.f) break;
+            if (object.kind != Kind::ModePortal || static_cast<Mode>(static_cast<int>(object.value)) != player.mode) continue;
+            // The last one counts, and of the ones next to each other the one
+            // on the way.
+            float distance = (player.x - object.x) * 4.f + std::abs(run.at(object.x).y - object.y);
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = object.y;
+            }
+        }
+        return best;
+    }
+
+    void replan(Frame const& player) {
+        // Remember what the game doesn't tell, like how high the room is.
+        State state;
+        std::array<int32_t, 3> used{-1, -1, -1};
+        bool known = tick / TICKS_PER_STEP < plan.size();
+        if (known) {
+            state = plan[tick / TICKS_PER_STEP].state;
+            for (size_t i = 0; i < used.size(); i++) {
+                if (state.used[i] >= 0) used[i] = nearby.objects[static_cast<size_t>(state.used[i])].id;
+            }
+        }
+
+        auto now = run.at(player.x);
+        float distance = SPEEDS[player.speed] * TICK * TICKS_PER_STEP * PLAN_STEPS;
+        this->lookAround(player, distance);
+        World world(nearby);
+
+        if (!known || state.mode != player.mode) {
+            state.mode = player.mode;
+            enterMode(world, state, player.mode, this->portalHeight(player));
+            state.boost = 0.f;
+            state.dashing = false;
+        }
+        state.x = player.x;
+        state.y = player.y;
+        state.flipped = player.flipped;
+        state.v = player.velocity * state.side();
+        state.mini = player.mini;
+        state.speed = player.speed;
+        state.dual = player.dual;
+        state.grounded = player.grounded;
+        state.fresh = state.fresh && player.holding;
+        state.holding = player.holding;
+        // Keep going if the run is on its way through something right now.
+        state.immune = now.clipping ? CLIP_STEPS : 0;
+        state.cost = 0;
+        state.missed = 0;
+        state.gates = 0;
+        state.nextGate = world.gateAt(state.x - state.half());
+        state.used = {-1, -1, -1};
+        for (size_t i = 0; i < nearby.objects.size(); i++) {
+            for (size_t n = 0; n < used.size(); n++) {
+                if (used[n] >= 0 && nearby.objects[i].id == used[n]) state.used[n] = static_cast<int32_t>(i);
+            }
+        }
+
+        // The run's own inputs usually still work.
+        plan.clear();
+        tick = 0;
+        auto end = state;
+        while (end.x < nearby.length) {
+            bool hold = run.at(static_cast<float>(end.x) + SPEEDS[end.speed] * TICK * TICKS_PER_STEP).holding;
+            plan.push_back({end, hold});
+            world.step(end, hold, true);
+        }
+        auto target = run.at(static_cast<float>(end.x));
+        auto planned = target.cost - std::min(target.cost, now.cost);
+        bool good = end.cost <= planned + PLAN_TOLERANCE && target.mode == end.mode && target.flipped == end.flipped
+            && std::abs(end.y - target.y) < DRIFT_TOLERANCE * 5.f;
+
+        if (!good) {
+            Control control;
+            Options options{.width = 120, .retryWidth = 240, .patience = 0.006f, .hurriedWidth = 40};
+            auto inputs = Search(nearby, world, state, options, control, &run).run();
+            std::vector<Planned> other;
+            for (size_t i = 1; i < inputs.frames.size(); i++) {
+                other.push_back({state, inputs.frames[i].holding});
+                world.step(state, inputs.frames[i].holding, true);
+            }
+            auto badness = [&](State const& state) {
+                return state.cost + static_cast<uint32_t>(std::min(std::abs(state.y - target.y), 300.f));
+            };
+            if (badness(state) < badness(end)) {
+                plan = std::move(other);
+                end = state;
+            }
+        }
+        // Better a small correction now than the wrong mode for a minute.
+        bool worse = now.missed + end.missed > target.missed || end.cost / CLIP_COST > planned / CLIP_COST;
+        if (worse && !detached && now.missed == knownMissed) pulling = true;
+        rejoinedTicks = 0;
+    }
+};
+
+Pilot::Pilot(Level level, Run const& run, Refresh refresh)
+    : m_impl(std::make_unique<Impl>(std::move(level), run, std::move(refresh))) {}
+
+Pilot::~Pilot() = default;
+
+Pilot::Move Pilot::decide(Frame const& player) {
+    auto& pilot = *m_impl;
+    pilot.compare(player);
+    if (pilot.pulling) {
+        auto target = pilot.run.at(player.x);
+        float distance = target.y - player.y;
+        bool rejoined = Impl::sameForm(target, player) && std::abs(distance) < DRIFT_TOLERANCE * 2.f;
+        pilot.rejoinedTicks = rejoined ? pilot.rejoinedTicks + 1 : 0;
+        if (pilot.rejoinedTicks < PULL_STEPS * TICKS_PER_STEP) {
+            pilot.plan.clear();
+            pilot.tick = 0;
+            float y = player.y + std::clamp(distance, -PULL_SPEED, PULL_SPEED);
+            return {.hold = target.holding, .pulled = true, .y = y, .velocity = target.velocity};
+        }
+        pilot.pulling = false;
+    }
+
+    auto step = pilot.tick / TICKS_PER_STEP;
+    if (pilot.tick % TICKS_PER_STEP == 0) {
+        bool ending = step + PLAN_RESERVE >= pilot.plan.size();
+        // Right after a new plan there is nothing to gain from another one.
+        bool drifted = step >= 2 && step < pilot.plan.size() && Impl::differs(pilot.plan[step].state, player);
+        if (ending || drifted) pilot.replan(player);
+    }
+    step = pilot.tick++ / TICKS_PER_STEP;
+    return {.hold = step < pilot.plan.size() && pilot.plan[step].hold};
 }
 
 Run tour(Level const& level) {
