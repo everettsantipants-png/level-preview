@@ -84,11 +84,79 @@ Speed toGameSpeed(int index) {
     }
 }
 
-arc::Future<autoplay::Run> findRun(autoplay::Level level, std::shared_ptr<autoplay::Control> control) {
-    co_return co_await arc::spawnBlocking<autoplay::Run>([level = std::move(level), control]() mutable {
+using Solution = std::pair<autoplay::Level, autoplay::Run>;
+
+arc::Future<Solution> findRun(autoplay::Level level, std::shared_ptr<autoplay::Control> control) {
+    co_return co_await arc::spawnBlocking<Solution>([level = std::move(level), control]() mutable {
         autoplay::applyTriggers(level);
-        return autoplay::solve(level, {}, *control);
+        auto run = autoplay::solve(level, {}, *control);
+        return Solution(std::move(level), std::move(run));
     });
+}
+
+autoplay::Mode modeOf(PlayerObject* player) {
+    using autoplay::Mode;
+    if (player->m_isShip) return Mode::Ship;
+    if (player->m_isBall) return Mode::Ball;
+    if (player->m_isBird) return Mode::Ufo;
+    if (player->m_isDart) return Mode::Wave;
+    if (player->m_isRobot) return Mode::Robot;
+    if (player->m_isSpider) return Mode::Spider;
+    if (player->m_isSwing) return Mode::Swing;
+    return Mode::Cube;
+}
+
+uint8_t speedOf(PlayerObject* player) {
+    float speed = player->m_playerSpeed;
+    if (speed < 0.8f) return 0;
+    if (speed < 1.f) return 1;
+    if (speed < 1.2f) return 2;
+    if (speed < 1.45f) return 3;
+    return 4;
+}
+
+// What the player in the game is doing right now.
+autoplay::Frame readPlayer(PlayLayer* layer, bool holding) {
+    auto player = layer->m_player1;
+    return {
+        .x = player->getPositionX(),
+        .y = player->getPositionY(),
+        .velocity = static_cast<float>(player->m_yVelocity) * VELOCITY_UNIT,
+        .mode = modeOf(player),
+        .speed = speedOf(player),
+        .holding = holding,
+        .mini = player->m_vehicleSize < 0.9f,
+        .flipped = player->m_isUpsideDown,
+        .dual = layer->m_gameState.m_isDualMode,
+        .grounded = player->m_isOnGround,
+    };
+}
+
+// Triggers can put objects anywhere, so ask the game where something is
+// instead of trusting what the level looked like when it was loaded.
+bool refreshObject(PlayLayer* layer, autoplay::Object& object) {
+    auto objects = layer->m_objects;
+    if (object.id < 0 || object.id >= static_cast<int>(objects->count())) return true;
+    auto real = static_cast<GameObject*>(objects->objectAtIndex(object.id));
+
+    // Movement that was planned for may not have happened yet, unless the
+    // player is almost there.
+    bool close = object.x - layer->m_player1->getPositionX() < 90.f;
+    bool planned = object.x != object.homeX || object.y != object.homeY;
+    if (planned && !close) return true;
+    if (close && real->m_isGroupDisabled) return false;
+
+    if (object.radius > 0.f) {
+        auto position = real->getRealPosition();
+        object.x = position.x;
+        object.y = position.y;
+    }
+    else {
+        auto const& rect = real->getObjectRect();
+        object.x = rect.getMidX();
+        object.y = rect.getMidY();
+    }
+    return true;
 }
 
 PlayLayer* createLayer(GJGameLevel* level, bool withoutObjects) {
@@ -260,9 +328,12 @@ void GameView::startSolving() {
     m_solveTask.spawn(
         "Level Preview: autoplay",
         findRun(std::move(scan.level), m_control),
-        [this](autoplay::Run run) {
-            log::debug("Found a run with {} frames and {} clips", run.frames.size(), run.clips);
-            m_run = std::move(run);
+        [this](Solution solution) {
+            m_run = std::move(solution.second);
+            log::debug("Found a run with {} frames and {} clips", m_run.frames.size(), m_run.clips);
+            m_pilot = std::make_unique<autoplay::Pilot>(std::move(solution.first), m_run, [this](autoplay::Object& object) {
+                return refreshObject(m_layer, object);
+            });
             m_state = State::Starting;
         }
     );
@@ -349,16 +420,16 @@ void GameView::onTick() {
         return;
     }
     // The run only knows how to go right. Let the game handle the rest.
-    if (player->m_isGoingLeft || player->m_isSideways) return this->setHolding(false);
+    if (!m_pilot || player->m_isGoingLeft || player->m_isSideways) return this->setHolding(false);
 
-    // The buttons are for the game to react to, like jumping and hitting orbs.
-    // The height comes from the run, so that small differences between its
-    // physics and the game's never add up.
-    float x = player->getPositionX();
-    auto frame = m_run.at(x);
-    this->setHolding(frame.holding);
-    player->m_yVelocity = frame.velocity / VELOCITY_UNIT;
-    player->setPosition({x, frame.y});
+    // Like a real macro, this only presses the button. The game does all of
+    // the moving, so what's on screen is what the level really does.
+    auto move = m_pilot->decide(readPlayer(m_layer, m_holding));
+    this->setHolding(move.hold);
+    if (move.pulled) {
+        player->m_yVelocity = move.velocity / VELOCITY_UNIT;
+        player->setPosition({player->getPositionX(), move.y});
+    }
 }
 
 void GameView::onFinished() {
