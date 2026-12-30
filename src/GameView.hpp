@@ -85,7 +85,7 @@ protected:
     std::shared_ptr<autoplay::Control> m_control;
     geode::async::TaskHolder<std::pair<autoplay::Level, autoplay::Run>> m_solveTask;
     autoplay::Run m_run;
-    std::unique_ptr<autoplay::Pilot> m_pilot;     // follows m_run;
+    std::unique_ptr<autoplay::Pilot> m_pilot;     // follows m_run
     float m_length = 1.f;
     bool m_platformer = false;
 
