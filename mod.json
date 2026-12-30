@@ -5,10 +5,14 @@
 	},
 	"id": "3vegd.level-preview",
 	"name": "Level Preview",
-	"version": "v1.0.0",
+	"version": "v2.0.0",
 	"developer": "3vegd",
-	"description": "Watch a level scroll by before you play it",
-	"tags": ["enhancement", "utility", "online"],
+	"description": "Watch a level being played before you play it",
+	"tags": [
+		"enhancement",
+		"utility",
+		"online"
+	],
 	"dependencies": {
 		"geode.node-ids": ">=v1.25.0"
 	},
@@ -27,42 +31,8 @@
 		"autoplay": {
 			"type": "bool",
 			"name": "Start Playing",
-			"description": "Starts scrolling as soon as the level has loaded.",
+			"description": "Starts playing as soon as the level is ready.",
 			"default": true
-		},
-		"hide-decorations": {
-			"type": "bool",
-			"name": "Hide Decorations",
-			"description": "Only shows objects that affect gameplay, like a layout.",
-			"default": false
-		},
-		"default-zoom": {
-			"type": "float",
-			"name": "Default Zoom",
-			"description": "1 shows as much height as the game does. Lower values show more of the level.",
-			"default": 1.0,
-			"min": 0.4,
-			"max": 4.0,
-			"control": {
-				"arrows": true,
-				"arrow-step": 0.1,
-				"slider": true,
-				"slider-step": 0.1
-			}
-		},
-		"max-objects": {
-			"type": "int",
-			"name": "Object Limit",
-			"description": "The most objects drawn at once. Lower this if detailed levels lag.",
-			"default": 4000,
-			"min": 500,
-			"max": 15000,
-			"control": {
-				"arrows": true,
-				"arrow-step": 500,
-				"slider": true,
-				"slider-step": 500
-			}
 		}
 	}
 }
