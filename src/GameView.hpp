@@ -2,6 +2,7 @@
 
 #include "Autoplay.hpp"
 #include "GameCapture.hpp"
+#include "Icons.hpp"
 
 #include <Geode/Geode.hpp>
 #include <Geode/binding/GJGameLevel.hpp>
@@ -33,6 +34,10 @@ public:
     // How many obstacles the autoplayer couldn't get around.
     int getClips() const { return m_run.clips; }
     bool isPlatformer() const { return m_platformer; }
+
+    // What the player in the preview looks like.
+    void setIcons(IconSet icons);
+    IconSet const& getIcons() const { return m_icons; }
 
     bool isPlaying() const { return m_playing; }
     void setPlaying(bool playing);
@@ -68,6 +73,7 @@ protected:
     void shutdown();
 
     void takeControls();
+    void showIcons(float progress);
     void setHolding(bool holding);
     float getPlayerX() const;
     void updatePicture();
@@ -88,6 +94,7 @@ protected:
     std::unique_ptr<autoplay::Pilot> m_pilot;     // follows m_run
     float m_length = 1.f;
     bool m_platformer = false;
+    IconSet m_icons = IconSet::ofPlayer();
 
     bool m_playing = false;
     bool m_finished = false;

@@ -2,11 +2,14 @@
 
 #include <Geode/binding/ButtonSprite.hpp>
 #include <Geode/binding/GJGameLevel.hpp>
+#include <Geode/binding/GameManager.hpp>
 #include <Geode/binding/MusicDownloadManager.hpp>
+#include <Geode/binding/SimplePlayer.hpp>
 #include <Geode/ui/NineSlice.hpp>
 #include <Geode/ui/Notification.hpp>
 #include <algorithm>
 #include <array>
+#include <unordered_map>
 
 using namespace geode::prelude;
 using State = GameView::State;
@@ -34,6 +37,25 @@ constexpr std::array<PlaybackSpeed, 4> SPEEDS{{
 
 ButtonSprite* createSpeedSprite(char const* text) {
     return ButtonSprite::create(text, 32, true, "bigFont.fnt", "GJ_button_04.png", 24.f, 0.5f);
+}
+
+constexpr float ICON_SIZE = 26.f;
+constexpr float ICON_LABEL_WIDTH = 56.f;
+constexpr char const* ICONS_KEY = "icons";
+// How the choice is saved, in the order of PreviewPopup::Icons.
+constexpr std::array<char const*, 3> ICON_CHOICES{"yours", "verifier", "default"};
+
+// Asking once per level is enough until the game is closed.
+std::unordered_map<int, verifiers::Verifier> s_verifiers;
+
+// Shows the icon that matters the most.
+SimplePlayer* createIcon(IconSet const& icons) {
+    auto gm = GameManager::sharedState();
+    auto player = SimplePlayer::create(icons.cube);
+    player->setColors(gm->colorForIdx(icons.color1), gm->colorForIdx(icons.color2));
+    if (icons.glow) player->setGlowOutline(gm->colorForIdx(icons.glowColor));
+    else player->disableGlowOutline();
+    return player;
 }
 
 // The same shape as the window, because that's the shape levels are drawn in.
@@ -79,6 +101,9 @@ bool PreviewPopup::init(GJGameLevel* level) {
     m_statusLabel = Label::create("Loading level", "bigFont.fnt");
     m_statusLabel->setScale(0.4f);
     m_mainLayer->addChildAtPosition(m_statusLabel, Anchor::BottomLeft, center - CCPoint{0.f, 22.f});
+
+    m_level = level;
+    this->setupIcons();
 
     m_songMissing = level->m_songID != 0 && !MusicDownloadManager::sharedState()->isSongDownloaded(level->m_songID);
 
@@ -192,6 +217,86 @@ void PreviewPopup::cycleSpeed() {
     m_speedIndex = (m_speedIndex + 1) % SPEEDS.size();
     m_view->setPlaybackSpeed(SPEEDS[m_speedIndex].value);
     m_speedButton->setDisplayNode(createSpeedSprite(SPEEDS[m_speedIndex].label));
+}
+
+void PreviewPopup::setupIcons() {
+    auto saved = Mod::get()->getSavedValue<std::string>(ICONS_KEY, ICON_CHOICES[0]);
+    auto choice = std::find(ICON_CHOICES.begin(), ICON_CHOICES.end(), saved);
+    if (choice != ICON_CHOICES.end()) m_icons = static_cast<Icons>(choice - ICON_CHOICES.begin());
+
+    m_iconBox = CCNode::create();
+    m_iconBox->setContentSize({ICON_SIZE, ICON_SIZE});
+    m_iconBox->setAnchorPoint({0.5f, 0.5f});
+    auto button = Button::createWithNode(m_iconBox, [this](Button*) { this->cycleIcons(); });
+    button->setID("icons-button"_spr);
+    m_mainLayer->addChildAtPosition(button, Anchor::TopRight, {-24.f, -17.f});
+
+    m_iconLabel = Label::create("", "bigFont.fnt");
+    m_iconLabel->setID("icons-label"_spr);
+    m_iconLabel->setAnchorPoint({1.f, 0.5f});
+    m_mainLayer->addChildAtPosition(m_iconLabel, Anchor::TopRight, {-41.f, -17.f});
+
+    this->wearIcons();
+}
+
+void PreviewPopup::cycleIcons() {
+    m_icons = static_cast<Icons>((static_cast<size_t>(m_icons) + 1) % ICON_CHOICES.size());
+    Mod::get()->setSavedValue<std::string>(ICONS_KEY, ICON_CHOICES[static_cast<size_t>(m_icons)]);
+    this->wearIcons();
+
+    switch (m_icons) {
+        case Icons::Yours: return this->showNote("Your icons");
+        case Icons::Default: return this->showNote("Default icons");
+        case Icons::Verifier: break;
+    }
+    if (!m_verifier) return this->showNote("Looking up who verified this level");
+    if (!m_verifier->icons) return this->showNote(fmt::format("Couldn't find {}'s icons", m_verifier->name));
+    this->showNote(fmt::format("{}'s icons, who {} this level", m_verifier->name, m_verifier->isCreator ? "made" : "verified"));
+}
+
+void PreviewPopup::findVerifier() {
+    auto query = verifiers::Query::of(m_level);
+    if (auto known = s_verifiers.find(query.level); known != s_verifiers.end() && query.level > 0) {
+        m_verifier = known->second;
+        return;
+    }
+    if (m_verifierTask.isPending()) return;
+    m_verifierTask.spawn("Level Preview: verifier", verifiers::find(query), [this, level = query.level](verifiers::Verifier verifier) {
+        if (verifier.icons) {
+            verifier.icons->fix();
+            s_verifiers[level] = verifier;
+        }
+        m_verifier = std::move(verifier);
+        if (m_icons == Icons::Verifier) this->wearIcons();
+    });
+}
+
+void PreviewPopup::wearIcons() {
+    if (m_icons == Icons::Verifier && !m_verifier) this->findVerifier();
+
+    // Until it's known who it is, and if they can't be found, it's the
+    // default ones.
+    IconSet icons;
+    std::string name = "Default";
+    if (m_icons == Icons::Yours) {
+        icons = IconSet::ofPlayer();
+        name = "You";
+    }
+    else if (m_icons == Icons::Verifier) {
+        name = m_verifier ? m_verifier->name : "...";
+        if (m_verifier && m_verifier->icons) icons = *m_verifier->icons;
+    }
+    m_view->setIcons(icons);
+
+    m_iconBox->removeAllChildren();
+    auto icon = createIcon(icons);
+    icon->setScale(0.7f);
+    icon->setPosition({ICON_SIZE / 2.f, ICON_SIZE / 2.f});
+    m_iconBox->addChild(icon);
+
+    m_iconLabel->setText(name);
+    m_iconLabel->setScale(1.f);
+    m_iconLabel->setScale(std::min(0.35f, ICON_LABEL_WIDTH / std::max(m_iconLabel->getContentWidth(), 1.f)));
 }
 
 bool PreviewPopup::ccTouchBegan(CCTouch* touch, CCEvent* event) {

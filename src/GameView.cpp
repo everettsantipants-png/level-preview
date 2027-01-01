@@ -328,6 +328,7 @@ void GameView::updateLoading() {
 
         // Creates the layer now and the objects bit by bit, like the play
         // button does.
+        IconDisguise disguise(m_icons);
         m_loadingLayer = createLayer(m_level, true);
         if (m_loadingLayer && m_loadingLayer->m_objectStrings.empty() && !(m_loadingLayer->m_loadingProgress >= 1.f)) {
             forgetLayer(m_loadingLayer);
@@ -402,12 +403,13 @@ void GameView::updateStarting() {
     this->takeControls();
     if (!m_layer->m_started) {
         if (++m_waitedFrames < START_PATIENCE) return;
+        IconDisguise disguise(m_icons);
         m_layer->startGame();
     }
     // Starting a level hides the mouse.
     PlatformToolbox::showCursor();
     m_state = State::Ready;
-    this->seek(0.f);
+    this->showIcons(0.f);
     this->setPlaying(Mod::get()->getSettingValue<bool>("autoplay"));
 }
 
@@ -433,6 +435,7 @@ void GameView::takeControls() {
 }
 
 void GameView::advance(float seconds) {
+    IconDisguise disguise(m_icons);
     while (seconds > 0.f && m_playing) {
         float step = std::min(seconds, MAX_STEP);
         seconds -= step;
@@ -513,6 +516,7 @@ float GameView::getProgress() const {
 void GameView::seek(float progress) {
     if (m_state != State::Ready) return;
     auto start = std::chrono::steady_clock::now();
+    IconDisguise disguise(m_icons);
 
     this->setHolding(false);
     m_finished = false;
@@ -566,6 +570,28 @@ void GameView::fastForward(float x) {
     while (this->getPlayerX() < x && !m_finished && std::chrono::steady_clock::now() - start < FAST_FORWARD_BUDGET) {
         m_layer->update(MAX_STEP);
     }
+}
+
+void GameView::setIcons(IconSet icons) {
+    if (icons == m_icons) return;
+    m_icons = icons;
+    if (m_state == State::Ready) this->showIcons(this->getProgress());
+}
+
+void GameView::showIcons(float progress) {
+    // There's no player to look at.
+    if (m_platformer) return this->seek(progress);
+    auto players = {m_layer->m_player1, m_layer->m_player2};
+    // These two are only made once. Everything else gets picked again whenever
+    // the player changes into it.
+    for (auto player : players) {
+        if (!player) continue;
+        player->updatePlayerRobotFrame(m_icons.robot);
+        player->updatePlayerSpiderFrame(m_icons.spider);
+    }
+    // Starting again from here makes the player change into what it is now.
+    this->seek(progress);
+    for (auto player : players) m_icons.applyTo(player, player == m_layer->m_player2);
 }
 
 void GameView::skipSeconds(float seconds) {
