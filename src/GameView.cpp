@@ -29,6 +29,9 @@ constexpr int START_PATIENCE = 120;
 constexpr float VELOCITY_UNIT = 54.f;
 constexpr int JUMP_BUTTON = 1;
 
+// How far off a moving object may be for the plan to still make sense.
+constexpr float MAX_SHIFT = 60.f;
+
 // How far off a jump may land before it counts as failed.
 constexpr float SEEK_TOLERANCE = 150.f;
 // The longest the game may freeze to get somewhere without jumping.
@@ -88,8 +91,9 @@ using Solution = std::pair<autoplay::Level, autoplay::Run>;
 
 arc::Future<Solution> findRun(autoplay::Level level, std::shared_ptr<autoplay::Control> control) {
     co_return co_await arc::spawnBlocking<Solution>([level = std::move(level), control]() mutable {
-        autoplay::applyTriggers(level);
-        auto run = autoplay::solve(level, {}, *control);
+        // Leave some cores for the game itself.
+        int threads = static_cast<int>(std::thread::hardware_concurrency()) / 2;
+        auto run = autoplay::applyAndSolve(level, {.threads = std::clamp(threads, 1, 6)}, *control);
         return Solution(std::move(level), std::move(run));
     });
 }
@@ -118,7 +122,7 @@ uint8_t speedOf(PlayerObject* player) {
 // What the player in the game is doing right now.
 autoplay::Frame readPlayer(PlayLayer* layer, bool holding) {
     auto player = layer->m_player1;
-    return {
+    autoplay::Frame frame{
         .x = player->getPositionX(),
         .y = player->getPositionY(),
         .velocity = static_cast<float>(player->m_yVelocity) * VELOCITY_UNIT,
@@ -129,7 +133,19 @@ autoplay::Frame readPlayer(PlayLayer* layer, bool holding) {
         .flipped = player->m_isUpsideDown,
         .dual = layer->m_gameState.m_isDualMode,
         .grounded = player->m_isOnGround,
+        .twin = {},
     };
+    if (auto twin = layer->m_player2; twin && frame.dual) {
+        frame.twin = {
+            .y = twin->getPositionY(),
+            .velocity = static_cast<float>(twin->m_yVelocity) * VELOCITY_UNIT,
+            .mode = modeOf(twin),
+            .mini = twin->m_vehicleSize < 0.9f,
+            .flipped = twin->m_isUpsideDown,
+            .grounded = twin->m_isOnGround,
+        };
+    }
+    return frame;
 }
 
 // Triggers can put objects anywhere, so ask the game where something is
@@ -138,23 +154,48 @@ bool refreshObject(PlayLayer* layer, autoplay::Object& object) {
     auto objects = layer->m_objects;
     if (object.id < 0 || object.id >= static_cast<int>(objects->count())) return true;
     auto real = static_cast<GameObject*>(objects->objectAtIndex(object.id));
+    float playerX = layer->m_player1->getPositionX();
 
-    // Movement that was planned for may not have happened yet, unless the
-    // player is almost there.
-    bool close = object.x - layer->m_player1->getPositionX() < 90.f;
-    bool planned = object.x != object.homeX || object.y != object.homeY;
-    if (planned && !close) return true;
-    if (close && real->m_isGroupDisabled) return false;
-
+    CCPoint position;
     if (object.radius > 0.f) {
-        auto position = real->getRealPosition();
-        object.x = position.x;
-        object.y = position.y;
+        position = real->getRealPosition();
     }
     else {
         auto const& rect = real->getObjectRect();
-        object.x = rect.getMidX();
-        object.y = rect.getMidY();
+        position = ccp(rect.getMidX(), rect.getMidY());
+    }
+
+    if (!object.path.empty()) {
+        // It's on the move. The plan knows where to, but may be a bit early or
+        // late, so shift it to where the object is right now.
+        auto next = std::upper_bound(object.path.begin(), object.path.end(), playerX, [](float x, autoplay::Waypoint const& point) {
+            return x < point.player;
+        });
+        if (next == object.path.begin() || next == object.path.end()) return true;
+        auto const& last = *std::prev(next);
+        float amount = (playerX - last.player) / (next->player - last.player);
+        float offsetX = position.x - (last.x + (next->x - last.x) * amount);
+        float offsetY = position.y - (last.y + (next->y - last.y) * amount);
+        if (std::hypot(offsetX, offsetY) > MAX_SHIFT) return true;
+        for (auto& point : object.path) {
+            point.x += offsetX;
+            point.y += offsetY;
+        }
+        return true;
+    }
+
+    // Movement that was planned for may not have happened yet, unless the
+    // player is almost there.
+    bool close = object.x - playerX < 90.f;
+    bool planned = object.x != object.homeX || object.y != object.homeY;
+    if (planned && !close) return true;
+    if (real->m_isGroupDisabled && (close || object.switchedBy != 0)) return false;
+
+    object.x = position.x;
+    object.y = position.y;
+    if (float rotation = real->getRotation(); std::abs(rotation - object.rotation) > 0.01f) {
+        object.rotation = rotation;
+        object.shape();
     }
     return true;
 }
@@ -287,6 +328,7 @@ void GameView::updateLoading() {
 
         // Creates the layer now and the objects bit by bit, like the play
         // button does.
+        IconDisguise disguise(m_icons);
         m_loadingLayer = createLayer(m_level, true);
         if (m_loadingLayer && m_loadingLayer->m_objectStrings.empty() && !(m_loadingLayer->m_loadingProgress >= 1.f)) {
             forgetLayer(m_loadingLayer);
@@ -361,12 +403,13 @@ void GameView::updateStarting() {
     this->takeControls();
     if (!m_layer->m_started) {
         if (++m_waitedFrames < START_PATIENCE) return;
+        IconDisguise disguise(m_icons);
         m_layer->startGame();
     }
     // Starting a level hides the mouse.
     PlatformToolbox::showCursor();
     m_state = State::Ready;
-    this->seek(0.f);
+    this->showIcons(0.f);
     this->setPlaying(Mod::get()->getSettingValue<bool>("autoplay"));
 }
 
@@ -392,6 +435,7 @@ void GameView::takeControls() {
 }
 
 void GameView::advance(float seconds) {
+    IconDisguise disguise(m_icons);
     while (seconds > 0.f && m_playing) {
         float step = std::min(seconds, MAX_STEP);
         seconds -= step;
@@ -429,6 +473,10 @@ void GameView::onTick() {
     if (move.pulled) {
         player->m_yVelocity = move.velocity / VELOCITY_UNIT;
         player->setPosition({player->getPositionX(), move.y});
+        if (auto twin = m_layer->m_player2; twin && m_layer->m_gameState.m_isDualMode) {
+            twin->m_yVelocity = move.twinVelocity / VELOCITY_UNIT;
+            twin->setPosition({twin->getPositionX(), move.twinY});
+        }
     }
 }
 
@@ -468,6 +516,7 @@ float GameView::getProgress() const {
 void GameView::seek(float progress) {
     if (m_state != State::Ready) return;
     auto start = std::chrono::steady_clock::now();
+    IconDisguise disguise(m_icons);
 
     this->setHolding(false);
     m_finished = false;
@@ -521,6 +570,28 @@ void GameView::fastForward(float x) {
     while (this->getPlayerX() < x && !m_finished && std::chrono::steady_clock::now() - start < FAST_FORWARD_BUDGET) {
         m_layer->update(MAX_STEP);
     }
+}
+
+void GameView::setIcons(IconSet icons) {
+    if (icons == m_icons) return;
+    m_icons = icons;
+    if (m_state == State::Ready) this->showIcons(this->getProgress());
+}
+
+void GameView::showIcons(float progress) {
+    // There's no player to look at.
+    if (m_platformer) return this->seek(progress);
+    auto players = {m_layer->m_player1, m_layer->m_player2};
+    // These two are only made once. Everything else gets picked again whenever
+    // the player changes into it.
+    for (auto player : players) {
+        if (!player) continue;
+        player->updatePlayerRobotFrame(m_icons.robot);
+        player->updatePlayerSpiderFrame(m_icons.spider);
+    }
+    // Starting again from here makes the player change into what it is now.
+    this->seek(progress);
+    for (auto player : players) m_icons.applyTo(player, player == m_layer->m_player2);
 }
 
 void GameView::skipSeconds(float seconds) {
